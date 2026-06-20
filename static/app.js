@@ -213,12 +213,11 @@ async function performOcrApiCall(file) {
         if (result.status === 'success') {
             appState.ocrData = result.data;
             
-            // Generate visual base64 thumbnail for history item
-            const thumbnail = await generateThumbnail(file);
-            saveToHistory(file.name, thumbnail, result.data);
+            // Reload database history list
+            initHistory();
             
-            // Render the Workspace Image and Canvas
-            setupWorkspaceImage(file);
+            // Render the Workspace Image pointing to the server-side file path
+            setupWorkspaceImage(result.data.file_path, result.data);
         } else {
             throw new Error('API returned unsuccessful status.');
         }
@@ -230,32 +229,34 @@ async function performOcrApiCall(file) {
     }
 }
 
-// Loads the file into the preview image element
-function setupWorkspaceImage(file) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-        previewImage.src = e.target.result;
-        previewImage.onload = () => {
-            // Store original dimensions
-            appState.originalWidth = previewImage.naturalWidth;
-            appState.originalHeight = previewImage.naturalHeight;
-            appState.currentImageElement = previewImage;
-            
-            // Switch views
-            loader.classList.add('hidden');
-            viewerContainer.classList.remove('hidden');
-            resetWorkspace.classList.remove('hidden');
-            
-            // Setup canvas size and draw overlays
-            handleCanvasResize();
-            
-            // Populate Results Panel
-            renderResults();
-            setMetricStatus('Completed', 'idle');
-            showToast('OCR processed successfully!');
-        };
+// Loads the server-hosted file into the preview image element
+function setupWorkspaceImage(fileUrl, ocrData) {
+    previewImage.src = '/' + fileUrl;
+    previewImage.onload = () => {
+        // Store original dimensions
+        appState.originalWidth = ocrData.stats.image_width;
+        appState.originalHeight = ocrData.stats.image_height;
+        appState.currentImageElement = previewImage;
+        
+        // Switch views
+        loader.classList.add('hidden');
+        viewerContainer.classList.remove('hidden');
+        resetWorkspace.classList.remove('hidden');
+        
+        // Setup canvas size and draw overlays
+        handleCanvasResize();
+        
+        // Populate Results Panel
+        renderResults();
+        setMetricStatus('Completed', 'idle');
+        showToast('OCR processed successfully!');
     };
-    reader.readAsDataURL(file);
+    
+    previewImage.onerror = () => {
+        loader.classList.add('hidden');
+        setMetricStatus('Error loading preview', 'idle');
+        showToast('OCR parsed but preview image could not be loaded from server.', 'error');
+    };
 }
 
 function resetAppWorkspace() {
@@ -286,7 +287,7 @@ function resetAppWorkspace() {
 function renderResults() {
     if (!appState.ocrData) return;
 
-    const { elements, full_text, stats } = appState.ocrData;
+    const { elements, stats } = appState.ocrData;
 
     // Show result panes
     resultsPlaceholder.classList.add('hidden');
@@ -305,7 +306,6 @@ function renderResults() {
             const span = document.createElement('span');
             span.className = 'ocr-block-item';
             span.setAttribute('data-index', index);
-            // Append clean text with a line break
             span.textContent = el.text;
             
             // Two-way interaction (Hover on text highlights box)
@@ -470,7 +470,7 @@ function handleCanvasMouseMove(e) {
     const elements = appState.ocrData.elements;
     let foundIndex = -1;
 
-    // Check bottom-up or standard loop to check intersections
+    // Check intersections
     for (let i = 0; i < elements.length; i++) {
         const box = elements[i].box;
         if (!box || box.length < 4) continue;
@@ -506,10 +506,6 @@ function highlightOcrIndex(index) {
         const spanIndex = parseInt(span.getAttribute('data-index'));
         if (spanIndex === index) {
             span.classList.add('highlight-hover');
-            // Scroll span into view smoothly within the text panel container
-            if (index !== -1 && span.parentNode) {
-                // Check if scroll is needed
-            }
         } else {
             span.classList.remove('highlight-hover');
         }
@@ -597,60 +593,46 @@ function handleSearch(e) {
 }
 
 /* ==========================================================================
-   Scan History Storage (localStorage)
+   Scan History Storage (SQLite Database Backend API)
    ========================================================================== */
-function initHistory() {
+async function initHistory() {
     try {
-        const storedHistory = localStorage.getItem('lumina-ocr-history');
-        if (storedHistory) {
-            appState.history = JSON.parse(storedHistory);
+        const response = await fetch('/api/history');
+        if (!response.ok) throw new Error('Could not fetch history list');
+        const result = await response.json();
+        
+        if (result.status === 'success') {
+            appState.history = result.data;
+            renderHistoryList();
         }
     } catch (e) {
-        console.error('Failed to load OCR history from local storage', e);
+        console.error('Failed to load OCR history from API', e);
         appState.history = [];
+        renderHistoryList();
     }
-    renderHistoryList();
-}
-
-function saveToHistory(filename, thumbnail, ocrData) {
-    const historyItem = {
-        id: 'hist_' + Date.now(),
-        filename: filename,
-        date: new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-        thumbnail: thumbnail, // base64 tiny thumbnail
-        ocrData: ocrData
-    };
-
-    // Limit history queue size to 10 items
-    appState.history.unshift(historyItem);
-    if (appState.history.length > 10) {
-        appState.history.pop();
-    }
-
-    localStorage.setItem('lumina-ocr-history', JSON.stringify(appState.history));
-    renderHistoryList();
 }
 
 function renderHistoryList() {
     if (appState.history.length === 0) {
         historyEmpty.classList.remove('hidden');
         historyList.classList.add('hidden');
-        clearHistoryBtn.setAttribute('disabled', 'true');
         return;
     }
 
     historyEmpty.classList.add('hidden');
     historyList.classList.remove('hidden');
-    clearHistoryBtn.removeAttribute('disabled');
 
     historyList.innerHTML = '';
     appState.history.forEach(item => {
         const li = document.createElement('li');
         li.className = 'history-item';
         
-        const thumbnailHtml = item.thumbnail 
-            ? `<img src="${item.thumbnail}" alt="thumbnail" style="width: 42px; height: 42px; object-fit: cover; border-radius: 6px; margin-right: 12px; border: 1px solid var(--border-color)">`
+        // Thumbnail pointing directly to server uploaded file (scaled by CSS cover)
+        const thumbnailHtml = item.file_path 
+            ? `<img src="/${item.file_path}" alt="thumbnail" style="width: 42px; height: 42px; object-fit: cover; border-radius: 6px; margin-right: 12px; border: 1px solid var(--border-color)">`
             : `<div style="width: 42px; height: 42px; display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.05); border-radius: 6px; margin-right: 12px; border: 1px solid var(--border-color)"><i class="fa-solid fa-file-lines" style="color:var(--text-muted)"></i></div>`;
+
+        const confidenceText = `${(item.avg_confidence * 100).toFixed(1)}%`;
 
         li.innerHTML = `
             <div style="display: flex; align-items: center; flex: 1; min-width: 0;">
@@ -659,7 +641,7 @@ function renderHistoryList() {
                     <div class="history-item-name" title="${item.filename}">${item.filename}</div>
                     <div class="history-item-meta">
                         <span><i class="fa-solid fa-clock"></i> ${item.date}</span>
-                        <span><i class="fa-solid fa-paragraph"></i> ${item.ocrData.stats.line_count} lines</span>
+                        <span><i class="fa-solid fa-bullseye"></i> ${confidenceText}</span>
                     </div>
                 </div>
             </div>
@@ -685,89 +667,96 @@ function renderHistoryList() {
     });
 }
 
-function loadHistoryItem(item) {
-    appState.ocrData = item.ocrData;
+async function loadHistoryItem(item) {
+    loader.classList.remove('hidden');
+    setMetricStatus('Loading', 'active');
     
-    // Toggle loader or visual warning
-    loader.classList.add('hidden');
-    viewerContainer.classList.remove('hidden');
-    resetWorkspace.classList.remove('hidden');
-    
-    // We render results
-    renderResults();
-    setMetricStatus('Completed (History)', 'idle');
-    
-    // Show a placeholder inside canvas because the original full-res image binary isn't stored in history
-    const ctx = overlayCanvas.getContext('2d');
-    ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    
-    // Display thumbnail inside the preview image slot if image is unavailable,
-    // or keep a placeholder background
-    previewImage.src = item.thumbnail || '';
-    appState.originalWidth = item.ocrData.stats.image_width;
-    appState.originalHeight = item.ocrData.stats.image_height;
-    
-    previewImage.onload = () => {
-        handleCanvasResize();
-    };
+    try {
+        const response = await fetch(`/api/history/${item.id}`);
+        if (!response.ok) throw new Error('Failed to load scan details');
+        const result = await response.json();
+        
+        if (result.status === 'success') {
+            appState.ocrData = result.data;
+            
+            // Set preview image source to server upload directory path
+            previewImage.src = '/' + result.data.file_path;
+            
+            previewImage.onload = () => {
+                appState.originalWidth = result.data.stats.image_width;
+                appState.originalHeight = result.data.stats.image_height;
+                appState.currentImageElement = previewImage;
+                
+                // Toggle view panels
+                loader.classList.add('hidden');
+                viewerContainer.classList.remove('hidden');
+                resetWorkspace.classList.remove('hidden');
+                
+                // Resize and draw canvas bounding boxes
+                handleCanvasResize();
+                renderResults();
+                
+                setMetricStatus('Completed (DB)', 'idle');
+                closeHistoryDrawer();
+                showToast('Loaded historic scan: ' + result.data.filename);
+            };
 
-    closeHistoryDrawer();
-    showToast('Loaded historic scan: ' + item.filename);
-}
-
-function deleteHistoryItem(id) {
-    appState.history = appState.history.filter(item => item.id !== id);
-    localStorage.setItem('lumina-ocr-history', JSON.stringify(appState.history));
-    renderHistoryList();
-    showToast('Scan deleted from history.');
-}
-
-function clearAllHistory() {
-    if (confirm('Are you sure you want to clear your entire scan history?')) {
-        appState.history = [];
-        localStorage.removeItem('lumina-ocr-history');
-        renderHistoryList();
-        showToast('All scan history cleared.');
+            previewImage.onerror = () => {
+                throw new Error('Image could not be fetched from server path.');
+            };
+        }
+    } catch (error) {
+        console.error(error);
+        loader.classList.add('hidden');
+        setMetricStatus('Error', 'idle');
+        showToast('Failed to load item: ' + error.message, 'error');
     }
 }
 
-// Helper to generate a low-resolution Base64 JPEG for localStorage thumbnails (~10-25KB)
-function generateThumbnail(file) {
-    return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-            const img = new Image();
-            img.onload = () => {
-                const canvas = document.createElement('canvas');
-                const MAX_WIDTH = 80;
-                const MAX_HEIGHT = 80;
-                let width = img.width;
-                let height = img.height;
+async function deleteHistoryItem(id) {
+    try {
+        const response = await fetch(`/api/history/${id}`, {
+            method: 'DELETE'
+        });
+        if (!response.ok) throw new Error('Failed to delete transaction');
+        const result = await response.json();
+        
+        if (result.status === 'success') {
+            showToast('Scan deleted from history.');
+            
+            // If the deleted document was currently active, reset workspace
+            if (appState.ocrData && appState.ocrData.id === id) {
+                resetAppWorkspace();
+            }
+            
+            initHistory();
+        }
+    } catch (e) {
+        console.error(e);
+        showToast('Error deleting item: ' + e.message, 'error');
+    }
+}
 
-                if (width > height) {
-                    if (width > MAX_WIDTH) {
-                        height *= MAX_WIDTH / width;
-                        width = MAX_WIDTH;
-                    }
-                } else {
-                    if (height > MAX_HEIGHT) {
-                        width *= MAX_HEIGHT / height;
-                        height = MAX_HEIGHT;
-                    }
-                }
-
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(img, 0, 0, width, height);
-                
-                // Return high compression JPEG data URL
-                resolve(canvas.toDataURL('image/jpeg', 0.6));
-            };
-            img.src = e.target.result;
-        };
-        reader.readAsDataURL(file);
-    });
+async function clearAllHistory() {
+    if (confirm('Clear All will permanently purge all database logs and uploaded files. Are you sure?')) {
+        try {
+            // Loop delete for all items to cleanly call filesystem deletes on the server
+            setMetricStatus('Clearing...', 'active');
+            
+            const deletePromises = appState.history.map(item => 
+                fetch(`/api/history/${item.id}`, { method: 'DELETE' })
+            );
+            
+            await Promise.all(deletePromises);
+            
+            resetAppWorkspace();
+            initHistory();
+            showToast('All scan history and server files cleared.');
+        } catch (e) {
+            console.error(e);
+            showToast('Error clearing history database.', 'error');
+        }
+    }
 }
 
 // Slide-out Drawer Actions
@@ -787,13 +776,13 @@ function closeHistoryDrawer() {
 function downloadTextFile() {
     if (!appState.ocrData) return;
     const blob = new Blob([appState.ocrData.full_text], { type: 'text/plain' });
-    triggerDownload(blob, `${cleanFileName(appState.currentFile?.name || 'ocr_result')}.txt`);
+    triggerDownload(blob, `${cleanFileName(appState.ocrData.filename || 'ocr_result')}.txt`);
 }
 
 function downloadJsonFile() {
     if (!appState.ocrData) return;
     const blob = new Blob([JSON.stringify(appState.ocrData, null, 2)], { type: 'application/json' });
-    triggerDownload(blob, `${cleanFileName(appState.currentFile?.name || 'ocr_result')}.json`);
+    triggerDownload(blob, `${cleanFileName(appState.ocrData.filename || 'ocr_result')}.json`);
 }
 
 function downloadCsvFile() {
@@ -808,7 +797,7 @@ function downloadCsvFile() {
     });
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    triggerDownload(blob, `${cleanFileName(appState.currentFile?.name || 'ocr_result')}.csv`);
+    triggerDownload(blob, `${cleanFileName(appState.ocrData.filename || 'ocr_result')}.csv`);
 }
 
 function triggerDownload(blob, filename) {
